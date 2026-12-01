@@ -1,0 +1,19 @@
+[voice]
+language = "en-US"
+device_name = "USB Audio Device"
+model_dir = "voice/models"
+capture_rate = 44100
+command_timeout = 10.0
+confirmation_timeout = 10.0
+audio_timeout = 2.0
+silence_ms = 800
+incomplete_timeout = 3.0
+vad_aggressiveness = 3
+min_rms = 200
+min_speech_ms = 90
+wake_confidence = 0.7
+wake_min_duration = 0.3
+wake_backend = "vosk"
+log_level = "INFO"
+player1_usb_slot = 1
+player2_usb_slot = 0
