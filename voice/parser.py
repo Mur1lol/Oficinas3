@@ -68,7 +68,7 @@ NUMBER_WORDS = {
 DIGITS = {w: str(n) for w, n in NUMBER_WORDS.items() if n <= 8}   # linhas do tabuleiro
 LEVEL_DIGITS = {w: str(n) for w, n in NUMBER_WORDS.items()}
 VALID_LEVEL_STRS = {str(i) for i in range(1, 11)}
-_DIGIT_TO_WORD = {str(n): w for w, n in NUMBER_WORDS.items()}
+_DIGIT_TO_WORD = {"0": "zero", **{str(n): w for w, n in NUMBER_WORDS.items()}}
 
 # Colunas: letras e alfabeto NATO
 COLUMNS = {
@@ -89,6 +89,7 @@ ACTIONS = {
     "RESIGN_GAME": ("resign", "resign game"),
     "VALIDATE_MOVE": ("validate",),
     "REPEAT_MOVE": ("repeat",),
+    "MODE_DEMO": ("option zero",),
     "MODE_PVP": ("option one",),
     "MODE_PVE": ("option two",),
     "COLOR_WHITE": ("white",),
@@ -201,6 +202,8 @@ def _match_once(tokens: list[str]):
     if head == "option":
         if not rest:
             return PREFIX, None, "Waiting for 'one' or 'two'."
+        if rest == ["zero"]:
+            return COMPLETE, ActionCommand("MODE_DEMO"), None
         if rest == ["one"]:
             return COMPLETE, ActionCommand("MODE_PVP"), None
         if rest == ["two"]:
@@ -275,7 +278,7 @@ def parse_confirmation(text: str | None, language: str | None = None) -> bool | 
 
 
 def command_vocabulary() -> set[str]:
-    words = {"start", "new", "game", "option", "level", "resign", "move", "to"}
+    words = {"start", "new", "game", "option", "zero", "level", "resign", "move", "to"}
     words |= set(_SINGLE_WORD) | set(NUMBER_WORDS) | set(COLUMNS)
     return words
 

@@ -55,6 +55,18 @@ _MAJOR_ORDER = [
 R_MAJOR_SLOTS = [(pt, (row, COL_CEM_DIR_NOBRE)) for row, pt in enumerate(_MAJOR_ORDER)]
 L_MAJOR_SLOTS = [(pt, (row, COL_CEM_ESQ_NOBRE)) for row, pt in enumerate(_MAJOR_ORDER)]
 
+# Sequencia de 16 meio-lances (8 lances completos) da animacao ate o ponto exato antes do roque (9. O-O)
+DEMO_PRE_CASTLING_MOVES: tuple[str, ...] = (
+    "e2e4", "d7d5",
+    "e4d5", "e7e6",
+    "g1f3", "d8h4",
+    "f3h4", "a7a5",
+    "f1e2", "b8a6",
+    "e2a6", "a5a4",
+    "a6e2", "a4a3",
+    "b1c3", "a3b2",
+)
+
 
 class PlanningError(RuntimeError):
     """Nao foi possivel planejar o movimento (sem caminho, cemiterio cheio...)."""
@@ -133,6 +145,19 @@ class MovePlanner:
         self.logic = BoardLogic()
         self._steps: list[tuple[float, float, int]] = []
         self._snapshot = None
+        self._rebuild()
+
+    def setup_pre_castling_demo(self) -> None:
+        """
+        Configura o tabuleiro logico, o grid fisico e os cemiterios exatamente
+        no estado pre-roque (lance 9 das Brancas) da animacao de demonstracao.
+        """
+        self.reset()
+        for uci in DEMO_PRE_CASTLING_MOVES:
+            self.apply_manual_move(chess.Move.from_uci(uci))
+        self._snapshot = None
+        self.robot_phys = self.home_phys()
+        self.carrying = False
         self._rebuild()
 
     # ── estado ───────────────────────────────────────────────────────────────

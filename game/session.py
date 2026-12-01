@@ -88,6 +88,7 @@ class VoiceChessGame:
         self._last_confirm_lines: tuple[str, ...] = ()
         self._first_run = True
         self._has_completed_game = False
+        self._demo_preset = False
         self._active_side_led = PLAYER
         self.listener = listener_factory(
             self._on_listening, self._on_confirm, self.speaker.wait_idle
@@ -245,6 +246,9 @@ class VoiceChessGame:
         elif isinstance(command, ActionCommand) and command.action == "RESIGN_GAME":
             speech = "Resign game. Say yes or no."
             lines = ("RESIGN GAME?", "END CURRENT GAME", "SAY: YES OR NO", "")
+        elif isinstance(command, ActionCommand) and command.action == "MODE_DEMO":
+            speech = "Option zero, presentation mode. Say yes or no."
+            lines = ("CONFIRM MODE?", "0 - DEMO PRESET", "SAY: YES OR NO", "")
         elif isinstance(command, ActionCommand) and command.action == "MODE_PVE":
             speech = "Option 2, Player versus engine mode. Say yes or no."
             lines = ("CONFIRM MODE?", "2 - PVE (ENGINE)", "SAY: YES OR NO", "")
@@ -290,6 +294,7 @@ class VoiceChessGame:
     # ------------------------------------------------------------------
 
     def _idle(self) -> None:
+        self._demo_preset = False
         self._set_active_side(PLAYER)
         self.leds.off()
         # Bloqueio: em IDLE, apenas START NEW GAME e permitido
@@ -353,13 +358,26 @@ class VoiceChessGame:
            - Seleciona nivel de dificuldade (1 a 10): "Magnus Level <1-10>"
            - Seleciona cor das pecas: "Magnus White" ou "Magnus Black"
         """
+        self._demo_preset = False
         self._set_active_side(PLAYER)
         self._sync_settings_from_disk()
 
-        # ── Passo 1: Escolher Modo de Jogo (Option 1 = PvP ou Option 2 = PvE) ──
+        # ── Passo 1: Escolher Modo de Jogo (Option 1 = PvP, Option 2 = PvE ou Option 0 escondida = Demo) ──
         mode = self._prompt_game_mode()
         if mode is None:
             return False
+
+        if mode == "demo":
+            self._demo_preset = True
+            self.game_mode = "pvp"
+            self.white_control = "voice"
+            self.black_control = "voice"
+            self.planner.setup_pre_castling_demo()
+            save_logical_board_snapshot(
+                self.planner.board,
+                status_text="Option 0 - Posição Pré-Roque configurada",
+            )
+            return True
 
         self.game_mode = mode
         if self.game_mode == "pvp":
@@ -404,11 +422,11 @@ class VoiceChessGame:
         self.speaker.say("Configuration cancelled.", wait=True)
 
     def _prompt_game_mode(self) -> str | None:
-        """Pergunta ao jogador o modo de jogo: Magnus Option 1 (PvP) ou Magnus Option 2 (PvE)."""
-        # Bloqueio: apenas OPTION 1 (MODE_PVP), OPTION 2 (MODE_PVE) e CANCEL sao permitidos
+        """Pergunta ao jogador o modo de jogo: Magnus Option 1 (PvP) ou Magnus Option 2 (PvE) [Option 0 escondida = Demo]."""
+        # Bloqueio: OPTION 0 (MODE_DEMO, escondida), OPTION 1 (MODE_PVP), OPTION 2 (MODE_PVE) e CANCEL sao permitidos
         self._set_allowed_commands(
             lambda cmd: isinstance(cmd, ActionCommand)
-            and cmd.action in ("MODE_PVP", "MODE_PVE", "CANCEL")
+            and cmd.action in ("MODE_DEMO", "MODE_PVP", "MODE_PVE", "CANCEL")
         )
         mode_lcd = (
             "SELECT GAME MODE",
@@ -447,6 +465,8 @@ class VoiceChessGame:
                 if cmd.action == "CANCEL":
                     self._cancel_to_idle()
                     return None
+                if cmd.action == "MODE_DEMO":
+                    return "demo"
                 if cmd.action == "MODE_PVP":
                     return "pvp"
                 if cmd.action == "MODE_PVE":
@@ -559,11 +579,14 @@ class VoiceChessGame:
     def _verify_initial_board_setup(self) -> bool:
         """
         Apos o Homing do Gantry, captura uma foto do tabuleiro para verificar se
-        todas as pecas estao nas posicoes iniciais corretas.
+        todas as pecas estao nas posicoes iniciais corretas (ou na posicao pre-roque na Option 0).
         Se nao estiverem, avisa no Speaker/LCD/LED e aguarda ``MAGNUS VALIDATE``
         para checar novamente.
         """
-        self.planner.reset()
+        if self._demo_preset:
+            self.planner.setup_pre_castling_demo()
+        else:
+            self.planner.reset()
         if self.camera is None or not self.camera.is_ready:
             return True
 
@@ -694,7 +717,10 @@ class VoiceChessGame:
     # ------------------------------------------------------------------
 
     def _play(self) -> None:
-        self.planner.reset()
+        if self._demo_preset:
+            self.planner.setup_pre_castling_demo()
+        else:
+            self.planner.reset()
         if (
             self.game_mode == "pve"
             or self._control_for(chess.WHITE) == "computer"

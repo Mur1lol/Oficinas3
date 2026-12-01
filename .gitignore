@@ -15,3 +15,5 @@ vision/diags/
 vision/game_settings.json
 vision/logical_board_state.json
 vision/validation_history.json
+/animacao
+/images_voicechess

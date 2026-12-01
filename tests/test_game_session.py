@@ -546,3 +546,79 @@ def test_verify_initial_board_setup_requires_magnus_validate():
     assert ("blink_both", "red", 3.0) in leds.history
     assert lcd.lines[0] == "BOARD VERIFIED"
 
+
+def test_hidden_option_zero_voice_and_full_demo_flow(monkeypatch):
+    from voice.parser import grammar
+    from voice.validator import validate
+
+    # 1. Parser & Validator checks for hidden Option 0
+    assert parse("option zero") == (ActionCommand("MODE_DEMO"), None)
+    assert parse("option 0") == (ActionCommand("MODE_DEMO"), None)
+    assert parse("magnus option zero") == (ActionCommand("MODE_DEMO"), None)
+    assert "zero" in grammar("command")
+    assert "zero" in grammar("wake")
+    assert validate(ActionCommand("MODE_DEMO"))["valid"] is True
+    # Zero must not leak into level or square rows
+    assert parse("level zero")[0] is None
+    assert parse("move e0 e4")[0] is None
+
+    # 2. Full Option 0 match flow: Castling -> c5 -> En Passant -> Promotion (Queen) -> Resign -> Organize
+    leds = DummyLeds()
+    lcd = DummyLcd()
+    speaker = DummySpeaker()
+    gantry = DummyGantry()
+
+    listener = DummyListener(
+        responses=[
+            ListenResult(ActionCommand("MODE_DEMO"), confirmed=True),        # Option 0 in _configure
+            ListenResult(MoveCommand("E1", "G1"), confirmed=True),           # 9. O-O (White Castling)
+            ListenResult(MoveCommand("C7", "C5"), confirmed=True),           # 9... c5 (Black)
+            ListenResult(MoveCommand("D5", "C6"), confirmed=True),           # 10. dxc6 e.p. (White En Passant)
+            ListenResult(MoveCommand("B2", "B1"), confirmed=True),           # 10... b1=? (Black Promotion)
+            ListenResult(ActionCommand("PROMOTE_QUEEN"), confirmed=True),    # Choose Queen from cemetery
+            ListenResult(ActionCommand("RESIGN_GAME"), confirmed=True),      # 11. White Resigns
+        ],
+        yes_no_responses=[True],                                             # Organize board? -> Yes!
+    )
+
+    mock_camera = MagicMock()
+    mock_camera.is_ready = True
+    mock_camera.verify_gantry_position.side_effect = lambda board, last_move=None, settle_seconds=0.0: (
+        verify_board_position(board, _board_state_from_chess(board), last_move=last_move)
+    )
+
+    game = VoiceChessGame(
+        leds, lcd, speaker, gantry, lambda *args: listener,
+        camera=mock_camera,
+    )
+    monkeypatch.setattr(game, "_sync_settings_from_disk", lambda: None)
+
+    # Menu still only announces Option 1 and Option 2 (Option 0 stays hidden!)
+    assert game._configure() is True
+    assert not any("Option 0" in s or "Option zero" in s for s in speaker.spoken)
+    assert game._demo_preset is True
+    assert game.game_mode == "pvp"
+    assert game.white_control == "voice"
+    assert game.black_control == "voice"
+
+    # Initial board check verifies against the pre-castling position (move 9, White to move)
+    assert game._verify_initial_board_setup() is True
+    assert game.planner.board.turn == chess.WHITE
+    assert game.planner.board.fullmove_number == 9
+    assert game.planner.cem_occ == {
+        (0, 0): chess.PAWN,
+        (4, 1): chess.QUEEN,
+        (1, 1): chess.KNIGHT,
+        (0, 13): chess.PAWN,
+    }
+
+    # Play the demo sequence and auto-reorganize at the end
+    game._play()
+
+    # After post-game auto-reorganization, all 32 pieces are back home and cemeteries are empty!
+    assert len(game.planner.cem_occ) == 0
+    starting = chess.Board()
+    for sq in chess.SQUARES:
+        assert game.planner.board.piece_at(sq) == starting.piece_at(sq)
+
+
