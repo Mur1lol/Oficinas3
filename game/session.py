@@ -585,6 +585,10 @@ class VoiceChessGame:
         """
         if self._demo_preset:
             self.planner.setup_pre_castling_demo()
+            save_logical_board_snapshot(
+                self.planner.board,
+                status_text="Option 0 - Verificação inicial (pré-roque)",
+            )
         else:
             self.planner.reset()
         if self.camera is None or not self.camera.is_ready:

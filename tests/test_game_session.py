@@ -622,6 +622,58 @@ def test_hidden_option_zero_voice_and_full_demo_flow(monkeypatch):
         assert game.planner.board.piece_at(sq) == starting.piece_at(sq)
 
 
+def test_castling_king_misread_as_black_is_forced_back_to_white():
+    from collections import Counter
+    import numpy as np
+    from game.planner import MovePlanner
+    from vision.piece_detector import PieceDetector, SquareAnalysis
+
+    mp = MovePlanner()
+    mp.setup_pre_castling_demo()
+    mp.apply_manual_move(chess.Move.from_uci("e1g1"))   # tabuleiro logico apos o roque
+    board = mp.board
+    names = {chess.PAWN: "pawn", chess.KNIGHT: "knight", chess.BISHOP: "bishop",
+             chess.ROOK: "rook", chess.QUEEN: "queen", chess.KING: "king"}
+
+    class Clf:
+        is_ready = True
+        has_samples = True
+
+        def __init__(self, scores):
+            self.scores = scores
+
+        def score_candidates(self, roi, color=None, center=None, expected_piece=None):
+            raw = dict(self.scores[chess.square_name(center[0]).upper()][color])
+            return dict(raw), raw
+
+    rois, results, scores = {}, {}, {}
+    for sq in chess.SQUARES:
+        n = chess.square_name(sq).upper()
+        rois[n] = np.zeros((80, 80, 3), dtype=np.uint8)
+        p = board.piece_at(sq)
+        if p is None:
+            results[n] = SquareAnalysis(n, False, None, None, 0.95, center=(sq, 40), occ_score=0.2)
+            continue
+        col = "white" if p.color == chess.WHITE else "black"
+        if n == "G1":
+            col = "black"  # rei branco lido como peca preta
+        base = {pt: 0.3 for pt in ("king", "queen", "rook", "bishop", "knight", "pawn")}
+        base[names[p.piece_type]] = 0.85
+        scores[n] = {"white": base, "black": dict(base, pawn=0.8, king=0.7)}
+        results[n] = SquareAnalysis(n, True, col, None, 0.6 if n == "G1" else 0.95,
+                                    center=(sq, 40), puck_score=12000.0, occ_score=1.8)
+
+    det = PieceDetector(reference_image=None)
+    det._classifier = Clf(scores)
+    det._apply_board_prior(results, rois, prior_board=board, prior_mode="post_move")
+
+    assert results["G1"].color == "white"
+    assert results["G1"].piece == "king"
+    assert results["F1"].piece == "rook"
+    black = Counter(a.piece for a in results.values() if a.occupied and a.color == "black")
+    assert black["pawn"] == 7 and black["king"] == 1 and sum(black.values()) == 13
+
+
 def test_piece_detector_enforces_exact_board_piece_type_limits():
     from collections import Counter
     import numpy as np

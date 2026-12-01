@@ -65,6 +65,9 @@ PHYSICAL_MAX_COUNTS: dict[str, int] = {
 }
 _ORDERED_PIECE_TYPES: tuple[str, ...] = ("king", "queen", "rook", "bishop", "knight", "pawn")
 
+# Bonus (alem do desempate leve do classificador) para a peca esperada pelo estado do tabuleiro
+PRIOR_SQUARE_BONUS: float = 0.08
+
 
 def _max_weight_matching(weights: np.ndarray) -> list[int]:
     """
@@ -598,6 +601,9 @@ class PieceDetector:
                         elif dst[0] in ("D", "F") and s_info[1] == "rook":
                             moved_into[dst] = s_info
 
+        if has_prior:
+            self._enforce_color_counts(results, prior_map, moved_into)
+
         self._classify_with_piece_limits(
             results,
             squares,
@@ -606,6 +612,54 @@ class PieceDetector:
             has_prior=has_prior,
             prior_mode=prior_mode,
         )
+
+    @staticmethod
+    def _enforce_color_counts(
+        results: dict[str, SquareAnalysis],
+        prior_map: dict[str, tuple[str, str] | None],
+        moved_into: dict[str, tuple[str, str]],
+    ) -> None:
+        """
+        Uma jogada nunca cria pecas: o numero de pecas de cada cor visto pela camera
+        nao pode ultrapassar o do tabuleiro logico (so diminui em capturas).
+        Se uma cor passar do limite (ex.: rei branco do roque lido como 'preto'),
+        corrige a cor das casas de destino do lance (cor da peca que se moveu) e,
+        se ainda sobrar, das casas novas com menor confianca.
+        """
+        prior_counts = {"white": 0, "black": 0}
+        for exp in prior_map.values():
+            if exp is not None:
+                prior_counts[exp[0]] += 1
+
+        def detected(col: str) -> list[str]:
+            return [s for s, a in results.items() if a.occupied and a.color == col]
+
+        for col, other in (("black", "white"), ("white", "black")):
+            surplus = len(detected(col)) - prior_counts[col]
+            if surplus <= 0:
+                continue
+            # 1) destinos do lance cuja peca que se moveu e da outra cor
+            for sq, (mv_color, _) in moved_into.items():
+                if surplus <= 0:
+                    break
+                a = results.get(sq)
+                if a is not None and a.occupied and a.color == col and mv_color == other:
+                    a.color = other
+                    surplus -= 1
+            # 2) casas ocupadas cuja cor esperada pelo tabuleiro logico e a outra cor (ou que
+            #    estavam vazias), da menor confianca para a maior
+            if surplus > 0:
+                cands = sorted(
+                    (a for s, a in results.items()
+                     if a.occupied and a.color == col
+                     and (prior_map.get(s) is None or prior_map[s][0] == other)),
+                    key=lambda a: a.confidence,
+                )
+                for a in cands:
+                    if surplus <= 0:
+                        break
+                    a.color = other
+                    surplus -= 1
 
     def _classify_with_piece_limits(
         self,
@@ -669,6 +723,11 @@ class PieceDetector:
                 adj_sc, raw_sc = self._classifier.score_candidates(
                     roi, color=col_name, center=a.center, expected_piece=hint
                 )
+                if adj_sc and hint in adj_sc:
+                    # Vies do estado do tabuleiro: casa que nao mudou e mantem a cor esperada
+                    # tende a continuar com a mesma peca (alem do limite de quantidade por tipo).
+                    adj_sc = dict(adj_sc)
+                    adj_sc[hint] = adj_sc[hint] + PRIOR_SQUARE_BONUS
                 if not adj_sc:
                     if hint is not None:
                         active_sqs.append(sq)
