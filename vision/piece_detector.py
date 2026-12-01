@@ -54,6 +54,82 @@ log = logging.getLogger(__name__)
 
 _YG80, _XG80 = np.ogrid[:80, :80]
 
+# Limite fisico estrito de pecas por cor no conjunto VoiceChess (16 pecas por lado)
+PHYSICAL_MAX_COUNTS: dict[str, int] = {
+    "king": 1,
+    "queen": 1,
+    "rook": 2,
+    "bishop": 2,
+    "knight": 2,
+    "pawn": 8,
+}
+_ORDERED_PIECE_TYPES: tuple[str, ...] = ("king", "queen", "rook", "bishop", "knight", "pawn")
+
+
+def _max_weight_matching(weights: np.ndarray) -> list[int]:
+    """
+    Exact maximum-weight bipartite matching (Kuhn-Munkres / Hungarian algorithm)
+    for an ``(n x m)`` matrix with ``n <= m``.
+    Returns ``assignment`` of length ``n`` where ``assignment[i]`` is the matched
+    column ``j`` in ``[0..m-1]``.
+    """
+    n, m = weights.shape
+    if n == 0:
+        return []
+    if n > m:
+        raise ValueError(f"Expected n <= m in bipartite matching, got {n} > {m}")
+
+    max_w = float(np.max(weights))
+    cost = max_w - weights
+
+    u = [0.0] * (n + 1)
+    v = [0.0] * (m + 1)
+    p = [0] * (m + 1)
+    way = [0] * (m + 1)
+
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv = [float("inf")] * (m + 1)
+        used = [False] * (m + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = float("inf")
+            j1 = 0
+            u_i0 = u[i0]
+            row = cost[i0 - 1]
+            for j in range(1, m + 1):
+                if not used[j]:
+                    cur = float(row[j - 1]) - u_i0 - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(m + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+
+    ans = [-1] * n
+    for j in range(1, m + 1):
+        if p[j] > 0:
+            ans[p[j] - 1] = j - 1
+    return ans
+
 
 # ---------------------------------------------------------------------------
 # SquareAnalysis
@@ -304,17 +380,12 @@ class PieceDetector:
             except Exception:
                 prior_board = None
 
-        use_fast_prior_pass = (
-            prior_mode != "off"
-            and prior_board is not None
-            and hasattr(prior_board, "piece_at")
-        )
         results: dict[str, SquareAnalysis] = {}
         ref_map = ref_squares if ref_squares is not None else self._ref_squares
         for sq, roi in squares.items():
             ref_roi = ref_map.get(sq)
             results[sq] = self.analyze_square(
-                sq, roi, ref_roi=ref_roi, classify_type=not use_fast_prior_pass
+                sq, roi, ref_roi=ref_roi, classify_type=False
             )
 
         if prior_mode != "off":
@@ -325,6 +396,15 @@ class PieceDetector:
                 max_pieces=max_pieces,
                 prior_mode=prior_mode,
                 unbiased_squares=unbiased_squares,
+            )
+        else:
+            self._classify_with_piece_limits(
+                results,
+                squares,
+                prior_map={},
+                moved_into={},
+                has_prior=False,
+                prior_mode="off",
             )
         return results
 
@@ -518,31 +598,188 @@ class PieceDetector:
                         elif dst[0] in ("D", "F") and s_info[1] == "rook":
                             moved_into[dst] = s_info
 
+        self._classify_with_piece_limits(
+            results,
+            squares,
+            prior_map=prior_map,
+            moved_into=moved_into,
+            has_prior=has_prior,
+            prior_mode=prior_mode,
+        )
+
+    def _classify_with_piece_limits(
+        self,
+        results: dict[str, SquareAnalysis],
+        squares: dict[str, np.ndarray],
+        prior_map: dict[str, tuple[str, str] | None],
+        moved_into: dict[str, tuple[str, str]],
+        has_prior: bool,
+        prior_mode: str,
+    ) -> None:
+        """
+        Jointly classify all occupied squares of each colour under exact piece-type
+        capacity limits derived from ``prior_board`` (or ``PHYSICAL_MAX_COUNTS`` when
+        no prior board is available), preventing impossible duplicate classifications
+        (such as 2 Queens, 2 Kings, >2 Knights/Bishops/Rooks, or >8 Pawns of the same
+        colour, or pieces already captured into the cemetery).
+        """
+        hints: dict[str, Optional[str]] = {}
         for sq, a in results.items():
             if not a.occupied:
                 continue
-            roi = squares.get(sq)
             exp = prior_map.get(sq)
-
-            # Determine weak tie-breaker hint ONLY if detected colour matches expected colour
-            prior_piece_hint: Optional[str] = None
+            hint: Optional[str] = None
             if sq in moved_into:
                 mv_color, mv_piece = moved_into[sq]
                 is_promo = (mv_piece == "pawn" and sq[1] in ("1", "8"))
                 if not is_promo and a.color == mv_color:
-                    prior_piece_hint = mv_piece
+                    hint = mv_piece
             elif exp is not None and a.color == exp[0]:
-                prior_piece_hint = exp[1]
+                hint = exp[1]
+            hints[sq] = hint
 
-            # Always run visual classification on occupied squares so swapped pieces are detected
-            if a.piece is None and self._classifier is not None and roi is not None:
-                a.piece, _ = self._classifier.classify(
-                    roi, a.color, center=a.center, expected_piece=prior_piece_hint
+        if self._classifier is None or not self._classifier.is_ready:
+            for sq, a in results.items():
+                if a.occupied and a.piece is None:
+                    a.piece = hints.get(sq)
+            return
+
+        uses_samples = self._classifier.has_samples
+
+        for col_name in ("white", "black"):
+            occ_sqs = [
+                sq for sq, a in results.items()
+                if a.occupied and a.color == col_name
+            ]
+            if not occ_sqs:
+                continue
+
+            active_sqs: list[str] = []
+            sq_scores: list[dict[str, float]] = []
+            for sq in occ_sqs:
+                a = results[sq]
+                roi = squares.get(sq)
+                hint = hints.get(sq)
+                if roi is None:
+                    if hint is not None:
+                        active_sqs.append(sq)
+                        sq_scores.append({pt: (0.75 if pt == hint else 0.0) for pt in _ORDERED_PIECE_TYPES})
+                    continue
+
+                adj_sc, raw_sc = self._classifier.score_candidates(
+                    roi, color=col_name, center=a.center, expected_piece=hint
                 )
+                if not adj_sc:
+                    if hint is not None:
+                        active_sqs.append(sq)
+                        sq_scores.append({pt: (0.75 if pt == hint else 0.0) for pt in _ORDERED_PIECE_TYPES})
+                    continue
 
-            # Fallback only when visual classifier returned None
-            if a.piece is None and prior_piece_hint is not None:
-                a.piece = prior_piece_hint
+                best_raw = max(raw_sc.values()) if raw_sc else -1.0
+                if not uses_samples and best_raw < cfg.PIECE_TYPE_MIN_SCORE and hint is None:
+                    a.piece = None
+                    continue
+
+                active_sqs.append(sq)
+                sq_scores.append(adj_sc)
+
+            n_active = len(active_sqs)
+            if n_active == 0:
+                continue
+
+            if has_prior:
+                prior_counts = {pt: 0 for pt in _ORDERED_PIECE_TYPES}
+                for exp in prior_map.values():
+                    if exp is not None and exp[0] == col_name and exp[1] in prior_counts:
+                        prior_counts[exp[1]] += 1
+
+                max_caps = {
+                    pt: max(PHYSICAL_MAX_COUNTS[pt], prior_counts[pt])
+                    for pt in _ORDERED_PIECE_TYPES
+                }
+                total_prior = sum(prior_counts.values())
+
+                if n_active <= total_prior:
+                    candidate_quotas = [dict(prior_counts)]
+
+                    # Allow 1-pawn-for-1-captured-piece swap if a pawn may have promoted
+                    if prior_mode in ("pre_move", "auto") and prior_counts["pawn"] >= 1:
+                        src_rank = "7" if col_name == "white" else "2"
+                        dst_rank = "8" if col_name == "white" else "1"
+                        pawn_vacated = any(
+                            exp == (col_name, "pawn") and not results[s].occupied
+                            for s, exp in prior_map.items()
+                            if s[1] == src_rank
+                        )
+                        piece_on_promo_rank = any(
+                            s[1] == dst_rank and prior_map.get(s) != (col_name, "pawn")
+                            for s in active_sqs
+                        )
+                        if pawn_vacated and piece_on_promo_rank:
+                            for promo_pt in ("queen", "rook", "bishop", "knight"):
+                                if prior_counts[promo_pt] < max_caps[promo_pt]:
+                                    q_alt = dict(prior_counts)
+                                    q_alt["pawn"] -= 1
+                                    q_alt[promo_pt] += 1
+                                    candidate_quotas.append(q_alt)
+
+                    best_assignment: list[str] = []
+                    best_total = float("-inf")
+                    for q in candidate_quotas:
+                        assigned, tot = self._solve_quota_assignment(sq_scores, q)
+                        if tot > best_total:
+                            best_total = tot
+                            best_assignment = assigned
+                else:
+                    # More pieces of this colour detected than in prior_board:
+                    # keep prior slots slightly preferred (+0.01) and expand up to physical set caps.
+                    slots: list[tuple[str, float]] = []
+                    for pt in _ORDERED_PIECE_TYPES:
+                        slots.extend((pt, 0.01) for _ in range(prior_counts[pt]))
+                    for pt in _ORDERED_PIECE_TYPES:
+                        extra_cap = max(0, max_caps[pt] - prior_counts[pt])
+                        slots.extend((pt, 0.0) for _ in range(extra_cap))
+                    while len(slots) < n_active:
+                        slots.append(("pawn", -0.05))
+
+                    w = np.zeros((n_active, len(slots)), dtype=np.float64)
+                    for i, sc in enumerate(sq_scores):
+                        for j, (pt, bonus) in enumerate(slots):
+                            w[i, j] = sc.get(pt, -1.0) + bonus
+                    cols = _max_weight_matching(w)
+                    best_assignment = [slots[j][0] for j in cols]
+            else:
+                best_assignment, _ = self._solve_quota_assignment(sq_scores, PHYSICAL_MAX_COUNTS)
+
+            for sq, assigned_pt in zip(active_sqs, best_assignment):
+                results[sq].piece = assigned_pt
+
+    @staticmethod
+    def _solve_quota_assignment(
+        sq_scores: list[dict[str, float]],
+        quota: dict[str, int],
+    ) -> tuple[list[str], float]:
+        n = len(sq_scores)
+        if n == 0:
+            return [], 0.0
+        slots: list[str] = []
+        for pt in _ORDERED_PIECE_TYPES:
+            slots.extend([pt] * max(0, int(quota.get(pt, 0))))
+        if len(slots) < n:
+            for pt in _ORDERED_PIECE_TYPES:
+                rem = max(0, PHYSICAL_MAX_COUNTS[pt] - int(quota.get(pt, 0)))
+                slots.extend([pt] * rem)
+        while len(slots) < n:
+            slots.append("pawn")
+
+        w = np.zeros((n, len(slots)), dtype=np.float64)
+        for i, sc in enumerate(sq_scores):
+            for j, pt in enumerate(slots):
+                w[i, j] = sc.get(pt, -1.0)
+        cols = _max_weight_matching(w)
+        assigned = [slots[j] for j in cols]
+        total = sum(float(w[i, cols[i]]) for i in range(n))
+        return assigned, total
 
     def analyze_cemetery_slot(
         self, index: int, roi: np.ndarray, side: str = "white"

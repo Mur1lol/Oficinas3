@@ -395,6 +395,90 @@ class PieceClassifier:
         if self.has_samples:
             log.info("[Classifier] Real samples loaded: %s", self.sample_counts())
 
+    def score_candidates(
+        self,
+        roi: np.ndarray,
+        color: Optional[str] = None,
+        center: Optional[tuple[int, int]] = None,
+        expected_piece: Optional[str] = None,
+    ) -> tuple[dict[str, float], dict[str, float]]:
+        """
+        Compute similarity scores across all 6 piece types for ``roi``.
+
+        Returns
+        -------
+        tuple[dict[str, float], dict[str, float]]
+            ``(adjusted_scores, raw_scores)`` mapping ``piece_type -> score``.
+            ``adjusted_scores`` includes a light +0.025 tie-breaker toward
+            ``expected_piece`` only when its raw score is within 0.035 of the
+            top raw score (so swapped pieces are never masked).
+        """
+        if self.has_samples:
+            icon, _ = _extract_icon(roi, color=color, center=center)
+            search = icon[_SEARCH_BOX[0]:_SEARCH_BOX[1], _SEARCH_BOX[0]:_SEARCH_BOX[1]]
+
+            color_map = self._samples.get(color, {}) if color in ("white", "black") else {}
+            raw_scores: dict[str, float] = {}
+            for ptype in _PIECE_TYPES:
+                tpls = color_map.get(ptype) or self._pooled_samples.get(ptype)
+                if not tpls:
+                    continue
+                best = max(float(cv2.matchTemplate(search, t, cv2.TM_CCOEFF_NORMED).max()) for t in tpls)
+                raw_scores[ptype] = best
+
+            if not raw_scores:
+                if expected_piece in _PIECE_TYPES:
+                    return {expected_piece: 0.70}, {expected_piece: 0.70}
+                return {}, {}
+
+            best_raw = max(raw_scores.values())
+            scores = dict(raw_scores)
+            if (
+                expected_piece in scores
+                and raw_scores[expected_piece] >= best_raw - 0.035
+            ):
+                scores[expected_piece] = min(1.0, scores[expected_piece] + 0.025)
+            return scores, raw_scores
+
+        if not self.is_ready:
+            if expected_piece in _PIECE_TYPES:
+                return {expected_piece: 0.72}, {expected_piece: 0.72}
+            return {}, {}
+
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
+        if center is None:
+            cx, cy, _, _ = locate_puck_center(gray)
+        else:
+            cx, cy = int(center[0]), int(center[1])
+
+        if gray.shape[0] == _SAMPLE_NORM and gray.shape[1] == _SAMPLE_NORM and (cx != 40 or cy != 40):
+            M = np.float32([[1.0, 0.0, float(40 - cx)], [0.0, 1.0, float(40 - cy)]])
+            gray = cv2.warpAffine(gray, M, (_SAMPLE_NORM, _SAMPLE_NORM), borderMode=cv2.BORDER_REPLICATE)
+
+        gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4)).apply(gray)
+        roi_edges = _edge_map(gray)
+
+        colors = [color] if color in self._templates else list(self._templates)
+        raw_scores = {}
+        for c in colors:
+            for ptype, variants in self._templates[c].items():
+                raw_scores[ptype] = max(
+                    raw_scores.get(ptype, -1.0),
+                    self._score(roi_edges, variants),
+                )
+
+        if not raw_scores:
+            return {}, {}
+
+        best_raw = max(raw_scores.values())
+        scores = dict(raw_scores)
+        if (
+            expected_piece in scores
+            and raw_scores[expected_piece] >= best_raw - 0.035
+        ):
+            scores[expected_piece] = min(1.0, scores[expected_piece] + 0.025)
+        return scores, raw_scores
+
     def _classify_samples(
         self,
         roi: np.ndarray,
@@ -402,31 +486,13 @@ class PieceClassifier:
         center: Optional[tuple[int, int]] = None,
         expected_piece: Optional[str] = None,
     ) -> tuple[Optional[str], float]:
-        icon, _ = _extract_icon(roi, color=color, center=center)
-        search = icon[_SEARCH_BOX[0]:_SEARCH_BOX[1], _SEARCH_BOX[0]:_SEARCH_BOX[1]]
-
-        color_map = self._samples.get(color, {}) if color in ("white", "black") else {}
-        raw_scores: dict[str, float] = {}
-        for ptype in _PIECE_TYPES:
-            tpls = color_map.get(ptype) or self._pooled_samples.get(ptype)
-            if not tpls:
-                continue
-            best = max(float(cv2.matchTemplate(search, t, cv2.TM_CCOEFF_NORMED).max()) for t in tpls)
-            raw_scores[ptype] = best
-
-        if not raw_scores:
+        scores, raw_scores = self.score_candidates(
+            roi, color=color, center=center, expected_piece=expected_piece
+        )
+        if not scores:
             return (expected_piece, 0.70) if expected_piece in _PIECE_TYPES else (None, 0.0)
 
         best_raw = max(raw_scores.values())
-        scores = dict(raw_scores)
-        # Vies leve (desempate): so aplica bonus (+0.025) se a peca esperada ja estiver
-        # visualmente proxima da melhor candidata (evita mascarar pecas trocadas de lugar).
-        if (
-            expected_piece in scores
-            and raw_scores[expected_piece] >= best_raw - 0.035
-        ):
-            scores[expected_piece] = min(1.0, scores[expected_piece] + 0.025)
-
         ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
         best_type, best = ranked[0]
         second = ranked[1][1] if len(ranked) > 1 else 0.0
@@ -475,40 +541,18 @@ class PieceClassifier:
         if not self.is_ready:
             return (expected_piece, 0.72) if expected_piece in _PIECE_TYPES else (None, 0.0)
 
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
-        if center is None:
-            cx, cy, _, _ = locate_puck_center(gray)
-        else:
-            cx, cy = int(center[0]), int(center[1])
-
-        if gray.shape[0] == _SAMPLE_NORM and gray.shape[1] == _SAMPLE_NORM and (cx != 40 or cy != 40):
-            M = np.float32([[1.0, 0.0, float(40 - cx)], [0.0, 1.0, float(40 - cy)]])
-            gray = cv2.warpAffine(gray, M, (_SAMPLE_NORM, _SAMPLE_NORM), borderMode=cv2.BORDER_REPLICATE)
-
-        gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4)).apply(gray)
-        roi_edges = _edge_map(gray)
-
-        colors = [color] if color in self._templates else list(self._templates)
-        scores: dict[str, float] = {}
-        for c in colors:
-            for ptype, variants in self._templates[c].items():
-                scores[ptype] = max(scores.get(ptype, -1.0),
-                                    self._score(roi_edges, variants))
-
-        best_raw = max(scores.values()) if scores else -1.0
-        if (
-            expected_piece in scores
-            and scores[expected_piece] >= best_raw - 0.035
-        ):
-            scores[expected_piece] = min(1.0, scores[expected_piece] + 0.025)
+        scores, _ = self.score_candidates(
+            roi, color=color, center=center, expected_piece=expected_piece
+        )
+        if not scores:
+            return None, 0.0
 
         ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
-        (best_type, best), (_, second) = ranked[0], ranked[1]
+        best_type, best = ranked[0]
+        second = ranked[1][1] if len(ranked) > 1 else 0.0
         if best < cfg.PIECE_TYPE_MIN_SCORE:
             return None, max(0.0, best)
 
         margin = best - second
         confidence = float(np.clip(0.5 * best + 2.5 * margin, 0.0, 1.0))
-        if margin < cfg.PIECE_TYPE_MIN_MARGIN:
-            return best_type, confidence
         return best_type, confidence

@@ -622,3 +622,140 @@ def test_hidden_option_zero_voice_and_full_demo_flow(monkeypatch):
         assert game.planner.board.piece_at(sq) == starting.piece_at(sq)
 
 
+def test_piece_detector_enforces_exact_board_piece_type_limits():
+    from collections import Counter
+    import numpy as np
+    from game.planner import MovePlanner
+    from vision.piece_detector import PHYSICAL_MAX_COUNTS, PieceDetector, SquareAnalysis
+
+    det = PieceDetector(reference_image=None)
+    dummy_rois = {
+        chess.square_name(sq).upper(): np.zeros((80, 80, 3), dtype=np.uint8)
+        for sq in chess.SQUARES
+    }
+
+    class MockNoisyClassifier:
+        is_ready = True
+        has_samples = True
+
+        def __init__(self, custom_scores):
+            self.custom_scores = custom_scores
+
+        def score_candidates(self, roi, color=None, center=None, expected_piece=None):
+            # Look up by center tag (encoded square index)
+            sq_idx = center[0]
+            sq_name = chess.square_name(sq_idx).upper()
+            raw = dict(self.custom_scores[sq_name])
+            best_raw = max(raw.values())
+            adj = dict(raw)
+            if expected_piece in adj and raw[expected_piece] >= best_raw - 0.035:
+                adj[expected_piece] = min(1.0, adj[expected_piece] + 0.025)
+            return adj, raw
+
+    # Scenario A: Starting board where C1 (Bishop), E2 (Pawn), and F1 (Bishop) all have noisy
+    # high "queen"/"king" scores, while D1 is the true Queen (0.94) and E1 is the true King (0.95).
+    board_start = chess.Board()
+    noisy_scores = {}
+    results = {}
+    name_map = {
+        chess.PAWN: "pawn", chess.KNIGHT: "knight", chess.BISHOP: "bishop",
+        chess.ROOK: "rook", chess.QUEEN: "queen", chess.KING: "king",
+    }
+    for sq in chess.SQUARES:
+        sq_name = chess.square_name(sq).upper()
+        p = board_start.piece_at(sq)
+        if p is None:
+            results[sq_name] = SquareAnalysis(sq_name, False, None, None, 0.95, center=(sq, 40), occ_score=0.2)
+            continue
+        col = "white" if p.color == chess.WHITE else "black"
+        true_t = name_map[p.piece_type]
+        sc = {pt: 0.35 for pt in PHYSICAL_MAX_COUNTS}
+        sc[true_t] = 0.82
+        if sq_name in ("C1", "F1"):
+            # Noisy bishops pretending to be queens!
+            sc["queen"] = 0.86
+            sc["bishop"] = 0.79
+        elif sq_name in ("E2", "D2"):
+            # Noisy pawns pretending to be kings/knights!
+            sc["king"] = 0.85
+            sc["knight"] = 0.84
+            sc["pawn"] = 0.78
+        elif sq_name == "D1":
+            sc["queen"] = 0.94
+        elif sq_name == "E1":
+            sc["king"] = 0.95
+        noisy_scores[sq_name] = sc
+        results[sq_name] = SquareAnalysis(sq_name, True, col, None, 0.95, center=(sq, 40), puck_score=12000.0, occ_score=1.8)
+
+    det._classifier = MockNoisyClassifier(noisy_scores)
+    det._apply_board_prior(results, dummy_rois, prior_board=board_start, prior_mode="post_move")
+
+    white_counts = Counter(a.piece for a in results.values() if a.occupied and a.color == "white")
+    assert white_counts == PHYSICAL_MAX_COUNTS
+    assert results["D1"].piece == "queen"
+    assert results["E1"].piece == "king"
+    assert results["C1"].piece == "bishop"
+    assert results["F1"].piece == "bishop"
+    assert results["E2"].piece == "pawn"
+
+    # Scenario B: Mid-game (Option 0 pre-castling), where Black Queen and 1 Black Knight were captured!
+    # Black has 0 Queens, 1 Knight, 7 Pawns on the board. Even if C8/F8 look like Queens/Knights,
+    # Black must have 0 Queens and at most 1 Knight!
+    mp = MovePlanner()
+    mp.setup_pre_castling_demo()
+    mid_board = mp.board.copy()
+    mid_scores = {}
+    mid_results = {}
+    for sq in chess.SQUARES:
+        sq_name = chess.square_name(sq).upper()
+        p = mid_board.piece_at(sq)
+        if p is None:
+            mid_results[sq_name] = SquareAnalysis(sq_name, False, None, None, 0.95, center=(sq, 40), occ_score=0.2)
+            continue
+        col = "white" if p.color == chess.WHITE else "black"
+        true_t = name_map[p.piece_type]
+        sc = {pt: 0.30 for pt in PHYSICAL_MAX_COUNTS}
+        sc[true_t] = 0.80
+        if sq_name == "C8":
+            sc["queen"] = 0.91  # Tempting false Queen, but Black's Queen is in the cemetery!
+        if sq_name == "F8":
+            sc["knight"] = 0.86  # Tempting 2nd Knight, but Black only has 1 Knight left (G8)!
+        if sq_name == "G8":
+            sc["knight"] = 0.93
+        mid_scores[sq_name] = sc
+        mid_results[sq_name] = SquareAnalysis(sq_name, True, col, None, 0.95, center=(sq, 40), puck_score=12000.0, occ_score=1.8)
+
+    det._classifier = MockNoisyClassifier(mid_scores)
+    det._apply_board_prior(mid_results, dummy_rois, prior_board=mid_board, prior_mode="post_move")
+
+    black_counts = Counter(a.piece for a in mid_results.values() if a.occupied and a.color == "black")
+    assert black_counts["queen"] == 0
+    assert black_counts["king"] == 1
+    assert black_counts["knight"] == 1
+    assert black_counts["rook"] == 2
+    assert black_counts["bishop"] == 2
+    assert black_counts["pawn"] == 7
+    assert mid_results["C8"].piece == "bishop"
+    assert mid_results["F8"].piece == "bishop"
+    assert mid_results["G8"].piece == "knight"
+
+    # Scenario C: Manual Pawn Promotion in pre_move (Black promotes B2 -> B1=Q from cemetery!)
+    promo_scores = dict(mid_scores)
+    promo_results = {k: SquareAnalysis(v.square, v.occupied, v.color, None, v.confidence, center=v.center, puck_score=v.puck_score, occ_score=v.occ_score) for k, v in mid_results.items()}
+    # B2 vacated, B1 occupied by Black Queen from cemetery!
+    b2_idx, b1_idx = chess.B2, chess.B1
+    promo_results["B2"] = SquareAnalysis("B2", False, None, None, 0.95, center=(b2_idx, 40), occ_score=0.1)
+    promo_results["B1"] = SquareAnalysis("B1", True, "black", None, 0.95, center=(b1_idx, 40), puck_score=14000.0, occ_score=2.0)
+    promo_scores["B1"] = {"queen": 0.93, "king": 0.40, "rook": 0.35, "bishop": 0.35, "knight": 0.30, "pawn": 0.25}
+
+    det._classifier = MockNoisyClassifier(promo_scores)
+    det._apply_board_prior(promo_results, dummy_rois, prior_board=mid_board, prior_mode="pre_move")
+
+    black_promo_counts = Counter(a.piece for a in promo_results.values() if a.occupied and a.color == "black")
+    assert promo_results["B1"].piece == "queen"
+    assert black_promo_counts["queen"] == 1
+    assert black_promo_counts["pawn"] == 6
+    assert black_promo_counts["king"] == 1
+
+
+
