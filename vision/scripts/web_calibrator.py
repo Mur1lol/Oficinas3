@@ -2,23 +2,7 @@
 """
 vision/scripts/web_calibrator.py
 ================================
-Calibrador web com LIVE VIEW, Configuração de Modo de Jogo (PvE / PvP) e
-Laboratório de Validação da Câmera para Raspberry Pi / PC (acesso via navegador).
-
-Funcoes:
-  - Video ao vivo da camera com os 4 cantos arrastaveis por cima
-  - Video ao vivo do tabuleiro corrigido (grade 8x8)
-  - Salvar camera_calibration.json e reference_empty.png
-  - Testar ocupacao (casa ocupada, cor e TIPO da peca)
-  - Treinar pecas: capturar amostras reais de cada peca direto da camera
-    (salvas em vision/pieces/samples/<tipo>_<cor>/)
-  - Configurar Modo de Jogo (PvE / PvP, controle por Voz+Gantry ou Manual,
-    nivel do Stockfish, verificacao pos-Gantry)
-  - Simular e inspecionar as validacoes da camera em tempo real:
-      * Modo Manual ("MAGNUS VALIDATE"): detecta qual lance foi feito no
-        tabuleiro fisico, valida se e legal ou invalido e mostra a fala (TTS)
-      * Modo PvE / Pos-Gantry: verifica se as pecas fisicas batem com o
-        tabuleiro logico esperado apos um movimento do Gantry
+Calibrador web com LIVE VIEW e Validação da Câmera para Raspberry Pi / PC.
 
 Uso:
     python vision/scripts/web_calibrator.py
@@ -51,7 +35,6 @@ import numpy as np
 import vision.config as cfg
 from vision.board_state import BoardState, SquareState
 from vision.board_verifier import (
-    GameSettings,
     annotate_validation_image,
     clear_validation_history,
     detect_and_validate_manual_move,
@@ -104,7 +87,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>VoiceChess — Calibrador, Modos de Jogo & Validação</title>
+  <title>VoiceChess — Calibrador</title>
   <style>
     :root {
       --bg: #0f172a; --card-bg: #1e293b; --card-border: #334155;
@@ -156,12 +139,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .counts .ok { color: #34d399; } .counts .zero { color: #f87171; }
     .info { font-size: 0.85rem; color: var(--text-muted); display: none; line-height: 1.5; background: #0f172a60; padding: 0.6rem; border-radius: 0.4rem; }
 
-    /* Estilos de Modo de Jogo e Validacao */
-    .form-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0.75rem; }
-    @media (max-width: 640px) { .form-grid { grid-template-columns: 1fr; } }
-    .field-box { background: #0f172a80; border: 1px solid var(--card-border); padding: 0.65rem 0.8rem; border-radius: 0.5rem; display: flex; flex-direction: column; gap: 0.35rem; }
-    .field-box label { font-size: 0.78rem; color: var(--text-muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
-    .mode-banner { background: #0f172a90; border-left: 4px solid var(--accent); padding: 0.7rem 0.9rem; border-radius: 0.4rem; font-size: 0.82rem; line-height: 1.45; color: #e2e8f0; }
+    /* Estilos de Validacao */
     .val-layout { display: grid; grid-template-columns: 270px 1fr; gap: 1rem; align-items: start; }
     @media (max-width: 720px) { .val-layout { grid-template-columns: 1fr; } }
     .chessboard-wrap { display: flex; flex-direction: column; align-items: center; gap: 0.4rem; }
@@ -186,136 +164,62 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <body>
   <header>
     <div>
-      <h1>VoiceChess — Calibrador, Modos de Jogo & Validação</h1>
-      <p style="color: var(--text-muted); font-size: 0.8rem;">Vídeo ao vivo, calibração de perspectiva, configuração PvE/PvP e laboratório de validação da câmera</p>
+      <h1>VoiceChess — Calibrador</h1>
     </div>
     <span class="status-badge"><span class="live-dot"></span> <span id="modeText">Ao Vivo</span> <span id="resText" style="color:#94a3b8;"></span></span>
   </header>
 
-  <!-- LINHA 1: MODO DE JOGO + LABORATORIO DE VALIDACAO -->
-  <div class="grid">
-    <!-- CARD: CONFIGURACAO DO MODO DE JOGO (PvE / PvP) -->
-    <div class="card">
-      <div class="card-title">
-        <span>🎮 Configuração do Modo de Jogo (PvE / PvP)</span>
-        <span id="activeModeBadge" class="badge badge-info">PvE</span>
-      </div>
-
-      <div class="controls" style="margin-top: 0.2rem;">
-        <div class="form-grid">
-          <div class="field-box">
-            <label for="gameModeSelect">Modo de Partida</label>
-            <select id="gameModeSelect" class="point-input" onchange="onGameModeFormChange()">
-              <option value="pve">PvE — Jogador vs Computador (Stockfish)</option>
-              <option value="pvp">PvP — Jogador vs Jogador</option>
-            </select>
-          </div>
-
-          <div class="field-box" id="levelBox">
-            <label for="levelSelect">Dificuldade Stockfish (PvE)</label>
-            <select id="levelSelect" class="point-input">
-              <option value="1">Nível 1 — Very Easy (Muito Fácil)</option>
-              <option value="2">Nível 2 — Easy (Fácil)</option>
-              <option value="3" selected>Nível 3 — Beginner (Iniciante)</option>
-              <option value="4">Nível 4 — Casual</option>
-              <option value="5">Nível 5 — Intermediate (Intermediário)</option>
-              <option value="6">Nível 6 — Club Player</option>
-              <option value="7">Nível 7 — Advanced (Avançado)</option>
-              <option value="8">Nível 8 — Expert</option>
-              <option value="9">Nível 9 — Master (Mestre)</option>
-              <option value="10">Nível 10 — Super Hard (Máximo)</option>
-            </select>
-          </div>
-
-          <div class="field-box">
-            <label for="whiteControlSelect">Controle das Brancas (White)</label>
-            <select id="whiteControlSelect" class="point-input" onchange="onGameModeFormChange()">
-              <option value="voice">🎤 Voz + Gantry (Automático)</option>
-              <option value="manual">✋ Manual no Tabuleiro ("MAGNUS VALIDATE")</option>
-            </select>
-          </div>
-
-          <div class="field-box">
-            <label for="blackControlSelect">Controle das Pretas (Black)</label>
-            <select id="blackControlSelect" class="point-input" onchange="onGameModeFormChange()">
-              <option value="computer">🤖 Computador (Stockfish + Gantry)</option>
-              <option value="voice">🎤 Voz + Gantry (Automático)</option>
-              <option value="manual">✋ Manual no Tabuleiro ("MAGNUS VALIDATE")</option>
-            </select>
-          </div>
-        </div>
-
-        <label style="display:flex; align-items:center; gap:0.55rem; font-size:0.84rem; background:#0f172a60; padding:0.55rem 0.75rem; border-radius:0.4rem; cursor:pointer;">
-          <input type="checkbox" id="verifyGantryCheck" checked onchange="onGameModeFormChange()">
-          <span>📷 <strong>Verificar posição pós-Gantry:</strong> capturar foto sempre que o Gantry terminar um movimento para checar se as peças estão nas casas corretas.</span>
-        </label>
-
-        <div id="modeBehaviorBanner" class="mode-banner"></div>
-
-        <div class="btn-group" style="justify-content: space-between;">
-          <span style="font-size: 0.76rem; color: var(--text-muted);">Salvo em <code>vision/game_settings.json</code> (lido automaticamente pelo <code>main.py</code>)</span>
-          <button class="btn-success" onclick="saveGameSettings()">💾 Salvar Modo de Jogo</button>
-        </div>
-      </div>
+  <!-- LINHA 1: VALIDACAO DA CAMERA & TABULEIRO LOGICO -->
+  <div class="card" style="margin-bottom: 1.25rem;">
+    <div class="card-title">
+      <span>Validação & Tabuleiro Lógico</span>
+      <span id="turnBadge" class="badge badge-info">Vez: Brancas</span>
     </div>
 
-    <!-- CARD: LABORATORIO DE VALIDACAO DA CAMERA & TABULEIRO LOGICO -->
-    <div class="card">
-      <div class="card-title">
-        <span>🔬 Simulador de Validação da Câmera & Tabuleiro Lógico</span>
-        <span id="turnBadge" class="badge badge-info">Vez: Brancas</span>
+    <div class="val-layout">
+      <!-- Mini tabuleiro logico interativo -->
+      <div class="chessboard-wrap">
+        <div id="logicalBoardGrid" class="chessboard"></div>
+        <div class="btn-group" style="justify-content: center; gap: 0.35rem;">
+          <button class="btn-secondary" style="padding:0.3rem 0.55rem; font-size:0.75rem;" onclick="logicalBoardAction('undo')" title="Desfazer último lance">↩️ Desfazer</button>
+          <button class="btn-secondary" style="padding:0.3rem 0.55rem; font-size:0.75rem;" onclick="logicalBoardAction('reset')" title="Posição inicial padrão">🔄 Início</button>
+          <button class="btn-secondary" style="padding:0.3rem 0.55rem; font-size:0.75rem;" onclick="logicalBoardAction('sync_from_camera')" title="Copia as peças da câmera para o tabuleiro lógico">📷 Ler da Câmera</button>
+        </div>
       </div>
 
-      <div class="val-layout">
-        <!-- Mini tabuleiro logico interativo -->
-        <div class="chessboard-wrap">
-          <div id="logicalBoardGrid" class="chessboard"></div>
-          <div style="font-size: 0.73rem; color: var(--text-muted); text-align: center;">
-            Clique em 2 casas para mover no tabuleiro lógico
-          </div>
-          <div class="btn-group" style="justify-content: center; gap: 0.35rem;">
-            <button class="btn-secondary" style="padding:0.3rem 0.55rem; font-size:0.75rem;" onclick="logicalBoardAction('undo')" title="Desfazer último lance">↩️ Desfazer</button>
-            <button class="btn-secondary" style="padding:0.3rem 0.55rem; font-size:0.75rem;" onclick="logicalBoardAction('reset')" title="Posição inicial padrão">🔄 Início</button>
-            <button class="btn-secondary" style="padding:0.3rem 0.55rem; font-size:0.75rem;" onclick="logicalBoardAction('sync_from_camera')" title="Copia as peças atualmente detectadas pela câmera para o tabuleiro lógico">📷 Ler da Câmera</button>
-          </div>
+      <!-- Controles de validacao e resultado -->
+      <div style="display:flex; flex-direction:column; gap:0.65rem;">
+        <div class="btn-group">
+          <button class="btn-warn" onclick="runMagnusValidate()">🎯 Simular "MAGNUS VALIDATE"</button>
+          <button class="btn-secondary" onclick="runVerifyPosition()">✅ Verificar Pós-Gantry</button>
         </div>
 
-        <!-- Controles de validacao e resultado -->
-        <div style="display:flex; flex-direction:column; gap:0.65rem;">
-          <div class="btn-group">
-            <button class="btn-warn" onclick="runMagnusValidate()">🎯 Simular "MAGNUS VALIDATE" (Manual)</button>
-            <button class="btn-secondary" onclick="runVerifyPosition()">✅ Verificar Posição Pós-Gantry (PvE)</button>
-          </div>
+        <label style="display:flex; align-items:center; gap:0.45rem; font-size:0.78rem; color:var(--text-muted); cursor:pointer;">
+          <input type="checkbox" id="autoApplyCheck" checked>
+          <span>Atualizar tabuleiro ao validar</span>
+        </label>
 
-          <label style="display:flex; align-items:center; gap:0.45rem; font-size:0.78rem; color:var(--text-muted); cursor:pointer;">
-            <input type="checkbox" id="autoApplyCheck" checked>
-            <span>Atualizar o tabuleiro lógico automaticamente quando <strong>MAGNUS VALIDATE</strong> detectar um lance válido</span>
-          </label>
-
-          <!-- Resultado da ultima validacao -->
-          <div class="speech-card" id="validationResultCard">
-            <div style="display:flex; justify-content:space-between; align-items:center;">
-              <strong style="font-size:0.84rem; color:var(--accent);" id="valTitle">Aguardando validação...</strong>
-              <span id="valStatusBadge" class="badge badge-info">Pronto</span>
-            </div>
-            <div style="font-size:0.83rem; line-height:1.4;" id="valMessage">
-              Faça um lance físico no tabuleiro e clique em <strong>Simular "MAGNUS VALIDATE"</strong>, ou teste a <strong>Verificação Pós-Gantry</strong>.
-            </div>
-            <div style="font-size:0.8rem; color:#fde047;" id="valSpeech"></div>
-            <div class="lcd-preview" id="valLcd">LCD: VOICE CHESS / READY</div>
+        <!-- Resultado da ultima validacao -->
+        <div class="speech-card" id="validationResultCard">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <strong style="font-size:0.84rem; color:var(--accent);" id="valTitle">Validação</strong>
+            <span id="valStatusBadge" class="badge badge-info">Pronto</span>
           </div>
+          <div style="font-size:0.83rem; line-height:1.4;" id="valMessage"></div>
+          <div style="font-size:0.8rem; color:#fde047;" id="valSpeech"></div>
+          <div class="lcd-preview" id="valLcd">LCD: VOICE CHESS / READY</div>
+        </div>
 
-          <!-- Historico de validacoes -->
-          <div>
-            <div style="display:flex; justify-content:space-between; align-items:center;">
-              <span style="font-size:0.78rem; font-weight:600; color:var(--text-muted);">📋 Histórico de Validações (clique para ver a foto anotada)</span>
-              <div style="display:flex; gap:0.35rem;">
-                <button class="btn-secondary" style="padding:0.2rem 0.5rem; font-size:0.7rem;" onclick="loadGameState()">🔄 Atualizar</button>
-                <button class="btn-secondary" style="padding:0.2rem 0.5rem; font-size:0.7rem;" onclick="clearHistory()">🗑️ Limpar</button>
-              </div>
+        <!-- Historico de validacoes -->
+        <div>
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span style="font-size:0.78rem; font-weight:600; color:var(--text-muted);">Histórico</span>
+            <div style="display:flex; gap:0.35rem;">
+              <button class="btn-secondary" style="padding:0.2rem 0.5rem; font-size:0.7rem;" onclick="loadGameState()">🔄 Atualizar</button>
+              <button class="btn-secondary" style="padding:0.2rem 0.5rem; font-size:0.7rem;" onclick="clearHistory()">🗑️ Limpar</button>
             </div>
-            <div class="history-list" id="historyList"></div>
           </div>
+          <div class="history-list" id="historyList"></div>
         </div>
       </div>
     </div>
@@ -326,7 +230,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <!-- COLUNA 1: CAMERA AO VIVO + CANTOS -->
     <div class="card">
       <div class="card-title">
-        <span>Câmera (arraste os 4 cantos) <span id="camSourceBadge" class="badge badge-info" style="margin-left:0.35rem;">Verificando...</span></span>
+        <span>Câmera <span id="camSourceBadge" class="badge badge-info" style="margin-left:0.35rem;">Verificando...</span></span>
         <div style="display: flex; gap: 0.4rem; align-items: center;">
           <select id="camDeviceSelect" class="point-input" style="padding: 0.2rem 0.4rem; font-size: 0.75rem;" title="Índice da câmera USB">
             <option value="0">Cam 0</option>
@@ -346,18 +250,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       <div class="controls">
         <div class="point-list">
-          <div class="point-row"><span class="point-color" style="background:#38bdf8;"></span><span>1. Sup. Esq (A8):</span>
+          <div class="point-row"><span class="point-color" style="background:#38bdf8;"></span><span>1. A8:</span>
             <input type="number" id="x0" class="point-input" onchange="manualCoord(0)"><input type="number" id="y0" class="point-input" onchange="manualCoord(0)"></div>
-          <div class="point-row"><span class="point-color" style="background:#4ade80;"></span><span>2. Sup. Dir (H8):</span>
+          <div class="point-row"><span class="point-color" style="background:#4ade80;"></span><span>2. H8:</span>
             <input type="number" id="x1" class="point-input" onchange="manualCoord(1)"><input type="number" id="y1" class="point-input" onchange="manualCoord(1)"></div>
-          <div class="point-row"><span class="point-color" style="background:#facc15;"></span><span>3. Inf. Dir (H1):</span>
+          <div class="point-row"><span class="point-color" style="background:#facc15;"></span><span>3. H1:</span>
             <input type="number" id="x2" class="point-input" onchange="manualCoord(2)"><input type="number" id="y2" class="point-input" onchange="manualCoord(2)"></div>
-          <div class="point-row"><span class="point-color" style="background:#fb923c;"></span><span>4. Inf. Esq (A1):</span>
+          <div class="point-row"><span class="point-color" style="background:#fb923c;"></span><span>4. A1:</span>
             <input type="number" id="x3" class="point-input" onchange="manualCoord(3)"><input type="number" id="y3" class="point-input" onchange="manualCoord(3)"></div>
-        </div>
-        <div class="instructions">
-          Coloque cada círculo no <strong>canto externo das casas</strong> (não nas letras/números da borda):
-          1=canto de A8, 2=canto de H8, 3=canto de H1, 4=canto de A1. Confira no painel da direita se as linhas verdes caem nas divisões das casas.
         </div>
         <div class="btn-group">
           <button class="btn-secondary" onclick="resetPoints()">Limpar Pontos</button>
@@ -369,7 +269,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <!-- COLUNA 2: TABULEIRO CORRIGIDO + DETECCAO + TREINO -->
     <div class="card">
       <div class="card-title">
-        <span>Tabuleiro Corrigido & Diagnóstico Visual (clique numa casa para selecioná-la)</span>
+        <span>Tabuleiro Corrigido</span>
       </div>
 
       <div class="preview-wrapper" id="previewBox">
@@ -381,15 +281,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <div style="display:flex; align-items:center; gap:0.5rem;">
             <label style="font-size: 0.85rem; color: var(--text-muted);">Orientação:</label>
             <select id="orientationSelect" class="point-input" onchange="syncCorners()">
-              <option value="normal">Normal (A1 em baixo à esquerda)</option>
-              <option value="flipped">Invertida (A1 no topo à direita)</option>
+              <option value="normal">Normal</option>
+              <option value="flipped">Invertida</option>
             </select>
           </div>
           <button class="btn-success" onclick="saveCalibration()">💾 Salvar Calibração</button>
         </div>
 
         <div class="slider-box">
-          <span>Sensibilidade (limiar MAD):</span>
+          <span>Limiar MAD:</span>
           <input type="range" id="thresholdSlider" min="0.04" max="0.25" step="0.01" value="0.10" oninput="document.getElementById('thresholdVal').textContent=parseFloat(this.value).toFixed(2)">
           <strong id="thresholdVal" style="color: var(--accent);">0.10</strong>
         </div>
@@ -405,11 +305,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
         <!-- TREINO DAS PECAS -->
         <div class="train-box">
-          <h2>🧠 Treinar peças (amostras reais da câmera)</h2>
-          <div class="instructions">
-            Coloque uma peça numa casa, clique na casa no painel acima (ou escolha abaixo), selecione tipo e cor e clique em <strong>Capturar</strong>.
-            Faça 3–5 capturas por peça, em casas claras e escuras e girando a peça.
-          </div>
+          <h2>Treinar Peças</h2>
           <div class="btn-group">
             <label style="font-size:0.85rem;">Casa:</label>
             <select id="squareSelect" class="point-input"></select>
@@ -421,7 +317,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <option value="white">Branca</option><option value="black">Preta</option>
             </select>
             <button onclick="captureSample()">📸 Capturar</button>
-            <button class="btn-secondary" onclick="clearSamples()">🗑️ Apagar deste tipo</button>
+            <button class="btn-secondary" onclick="clearSamples()">🗑️ Apagar</button>
           </div>
           <div class="counts" id="countsBox"></div>
         </div>
@@ -669,81 +565,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       post("/api/clear_samples", { type: t, color: c }).then(() => { showAlert("Amostras apagadas."); loadCounts(); });
     }
 
-    // ── Modo de Jogo (PvE / PvP) ──
-    function onGameModeFormChange() {
-      const mode = document.getElementById("gameModeSelect").value;
-      const blackSel = document.getElementById("blackControlSelect");
-      const whiteSel = document.getElementById("whiteControlSelect");
-      const levelBox = document.getElementById("levelBox");
-      const verifyCheck = document.getElementById("verifyGantryCheck").checked;
-      const badge = document.getElementById("activeModeBadge");
-
-      if (mode === "pve") {
-        blackSel.value = "computer";
-        blackSel.disabled = true;
-        levelBox.style.opacity = "1";
-        badge.textContent = "PvE (vs Stockfish)";
-      } else {
-        if (blackSel.value === "computer") blackSel.value = "manual";
-        blackSel.disabled = false;
-        levelBox.style.opacity = "0.45";
-        badge.textContent = "PvP (2 Jogadores)";
-      }
-
-      const wCtrl = whiteSel.value === "manual" ? "Manual (MAGNUS VALIDATE)" : "Voz + Gantry";
-      const bCtrl = mode === "pve"
-        ? "Computador (Stockfish + Gantry)"
-        : (blackSel.value === "manual" ? "Manual (MAGNUS VALIDATE)" : "Voz + Gantry");
-
-      const banner = document.getElementById("modeBehaviorBanner");
-      if (mode === "pve") {
-        banner.innerHTML = `<strong>Comportamento da Câmera no Modo PvE:</strong><br>`
-          + `• <strong>Brancas (${wCtrl}) vs Pretas (${bCtrl}):</strong> `
-          + (verifyCheck
-             ? `Sempre que o <strong>Gantry</strong> concluir um movimento, a câmera captura uma foto automaticamente para verificar se as peças físicas estão nas casas esperadas.`
-             : `Verificação pós-Gantry desativada.`)
-          + (whiteSel.value === "manual"
-             ? `<br>• Como as Brancas estão em modo <strong>Manual</strong>, diga <code>MAGNUS VALIDATE</code> após mover sua peça no tabuleiro.`
-             : ``);
-      } else {
-        banner.innerHTML = `<strong>Comportamento da Câmera no Modo PvP:</strong><br>`
-          + `• <strong>Brancas:</strong> ${wCtrl} &nbsp;|&nbsp; <strong>Pretas:</strong> ${bCtrl}<br>`
-          + `• Nos turnos em modo <strong>Manual</strong>, o jogador move a peça fisicamente e diz <code>MAGNUS VALIDATE</code>. A câmera tira uma foto, valida se o lance é legal ou inválido e anuncia em voz alta qual foi o lance jogado!`;
-      }
-    }
-
-    function saveGameSettings() {
-      const payload = {
-        game_mode: document.getElementById("gameModeSelect").value,
-        level: parseInt(document.getElementById("levelSelect").value, 10),
-        white_control: document.getElementById("whiteControlSelect").value,
-        black_control: document.getElementById("blackControlSelect").value,
-        verify_gantry_moves: document.getElementById("verifyGantryCheck").checked,
-        diff_threshold: parseFloat(document.getElementById("thresholdSlider").value)
-      };
-      post("/api/game_settings", payload).then(res => {
-        if (res.success) {
-          showAlert("Configuração de modo de jogo salva em <strong>game_settings.json</strong>!");
-          applyGameSettingsToForm(res.settings);
-        } else {
-          showAlert("Erro ao salvar modo de jogo: " + res.error, false);
-        }
-      });
-    }
-
-    function applyGameSettingsToForm(s) {
-      if (!s) return;
-      document.getElementById("gameModeSelect").value = s.game_mode || "pve";
-      document.getElementById("levelSelect").value = s.level || 4;
-      document.getElementById("whiteControlSelect").value = s.white_control || "voice";
-      document.getElementById("blackControlSelect").value = s.black_control || (s.game_mode === "pve" ? "computer" : "manual");
-      document.getElementById("verifyGantryCheck").checked = s.verify_gantry_moves !== false;
-      if (s.diff_threshold) {
-        document.getElementById("thresholdSlider").value = s.diff_threshold;
-        document.getElementById("thresholdVal").textContent = parseFloat(s.diff_threshold).toFixed(2);
-      }
-      onGameModeFormChange();
-    }
+    // ── Modo de Jogo removido ──
 
     // ── Tabuleiro Logico & Validacoes da Camera ──
     function renderLogicalBoard(boardData) {
@@ -876,7 +698,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const box = document.getElementById("historyList");
       box.innerHTML = "";
       if (!cachedHistory.length) {
-        box.innerHTML = `<div style="font-size:0.76rem; color:var(--text-muted); padding:0.4rem;">Nenhuma validação registrada ainda.</div>`;
+        box.innerHTML = `<div style="font-size:0.76rem; color:var(--text-muted); padding:0.4rem;">Sem registros.</div>`;
         return;
       }
       cachedHistory.forEach((it, idx) => {
@@ -907,7 +729,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     let lastHistorySignature = "";
     function loadGameState(isPoll) {
       fetch("/api/game_state").then(r => r.json()).then(data => {
-        if (!isPoll && data.settings) applyGameSettingsToForm(data.settings);
         if (data.board && !selectedLogicalSquare) renderLogicalBoard(data.board);
         if (data.history) {
           const top = data.history[0];
@@ -1340,28 +1161,10 @@ class WebCalibratorApp:
     def get_game_state(self) -> dict:
         # Sincroniza caso o jogo principal (main.py) tenha atualizado o estado logico
         self._sync_logical_board_from_disk()
-        settings = GameSettings.load()
         return {
-            "settings": settings.to_dict(),
             "board": self.serialize_logical_board(),
             "history": load_validation_history(),
         }
-
-    def save_game_settings(self, data: dict) -> dict:
-        try:
-            current = GameSettings.load()
-            settings = GameSettings(
-                game_mode=data.get("game_mode", current.game_mode),
-                level=int(data.get("level", current.level)),
-                white_control=data.get("white_control", current.white_control),
-                black_control=data.get("black_control", current.black_control),
-                verify_gantry_moves=bool(data.get("verify_gantry_moves", current.verify_gantry_moves)),
-                diff_threshold=float(data.get("diff_threshold", current.diff_threshold)),
-            ).normalize()
-            settings.save()
-            return {"success": True, "settings": settings.to_dict()}
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
 
     def manipulate_logical_board(self, data: dict) -> dict:
         action = data.get("action", "")
@@ -1652,8 +1455,6 @@ def make_handler(app: WebCalibratorApp):
                 self._json(app.capture_sample(data.get("square"), data.get("type"), data.get("color")))
             elif path == "/api/clear_samples":
                 self._json(app.clear_samples(data.get("type"), data.get("color")))
-            elif path == "/api/game_settings":
-                self._json(app.save_game_settings(data))
             elif path == "/api/logical_board":
                 self._json(app.manipulate_logical_board(data))
             elif path == "/api/validate_manual":

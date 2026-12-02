@@ -65,12 +65,16 @@ NUMBER_WORDS = {
     "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
     "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
 }
-DIGITS = {w: str(n) for w, n in NUMBER_WORDS.items() if n <= 8}   # linhas do tabuleiro
+DIGITS = {
+    **{w: str(n) for w, n in NUMBER_WORDS.items() if n <= 8},  # linhas do tabuleiro
+    "h": "8",  # confusao acustica comum ("eight" ouvido como "h")
+}
 LEVEL_DIGITS = {w: str(n) for w, n in NUMBER_WORDS.items()}
 VALID_LEVEL_STRS = {str(i) for i in range(1, 11)}
 _DIGIT_TO_WORD = {"0": "zero", **{str(n): w for w, n in NUMBER_WORDS.items()}}
+_LEVEL_WORDS_MAP = {**NUMBER_WORDS, "h": 8}
 
-# Colunas: letras e alfabeto NATO
+# Colunas: letras e alfabeto NATO (+ "eight" ouvido no lugar de "h")
 COLUMNS = {
     "a": "a", "ay": "a", "alpha": "a",
     "b": "b", "bee": "b", "bravo": "b",
@@ -79,7 +83,7 @@ COLUMNS = {
     "e": "e", "ee": "e", "echo": "e",
     "f": "f", "eff": "f", "foxtrot": "f",
     "g": "g", "gee": "g", "golf": "g",
-    "h": "h", "hotel": "h",
+    "h": "h", "hotel": "h", "eight": "h",
 }
 PROMO_PIECES = {"queen": "q", "rook": "r", "bishop": "b", "knight": "n"}
 
@@ -131,10 +135,15 @@ def normalize(text: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9\s]", " ", text).split())
 
 
+# Tokens que podem ocorrer legitimamente em sequencia (ex.: "h h" ou "eight eight" para H8)
+_KEEP_ADJACENT_DUPLICATES = {"h", "eight"}
+
+
 def _tokens(text: str) -> list[str]:
     """
     Normaliza, descarta [unk]/'magnus', expande atalhos digitados (e2 -> e two, 3 -> three)
-    e remove palavras identicas repetidas em sequencia (ex.: 'level level two' -> 'level two').
+    e remove palavras identicas repetidas em sequencia (ex.: 'level level two' -> 'level two'),
+    preservando repeticoes de 'h'/'eight' (ex.: 'h h' -> H8).
     """
     raw: list[str] = []
     for tok in normalize(text).split():
@@ -149,7 +158,7 @@ def _tokens(text: str) -> list[str]:
 
     out: list[str] = []
     for tok in raw:
-        if out and out[-1] == tok:
+        if out and out[-1] == tok and tok not in _KEEP_ADJACENT_DUPLICATES:
             continue
         out.append(tok)
     return out
@@ -213,8 +222,8 @@ def _match_once(tokens: list[str]):
     if head == "level":
         if not rest:
             return PREFIX, None, "Waiting for the level (one-ten)."
-        if len(rest) == 1 and rest[0] in NUMBER_WORDS:
-            return COMPLETE, LevelCommand(NUMBER_WORDS[rest[0]]), None
+        if len(rest) == 1 and rest[0] in _LEVEL_WORDS_MAP:
+            return COMPLETE, LevelCommand(_LEVEL_WORDS_MAP[rest[0]]), None
         return INVALID, None, "Expected a difficulty level from one to ten."
 
     if head == "resign":
