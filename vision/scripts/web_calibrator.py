@@ -648,7 +648,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const speech = document.getElementById("valSpeech");
       const lcd = document.getElementById("valLcd");
 
-      const ok = res.valid !== undefined ? res.valid : res.matches;
+      const ok = res.valid !== undefined ? !!res.valid : (res.success !== undefined ? !!res.success : !!res.matches);
       title.textContent = titlePrefix + (res.san ? ` — ${res.san} (${res.move_uci})` : "");
       badge.className = "badge " + (ok ? "badge-ok" : "badge-err");
       badge.textContent = ok ? "VÁLIDO / OK" : (res.error_code || "INVÁLIDO");
@@ -704,10 +704,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       cachedHistory.forEach((it, idx) => {
         const row = document.createElement("div");
         row.className = "history-item";
-        const isManual = it.type === "manual_validate";
+        const kind = it.type || it.kind;
+        const isManual = kind === "manual_validate";
         const typeLabel = isManual ? "MAGNUS VALIDATE" : "PÓS-GANTRY";
-        const badgeCls = it.valid ? "badge-ok" : "badge-err";
-        const statusTxt = it.valid ? (it.san || it.move_uci || "OK") : (it.error_code || "ERRO");
+        const ok = it.valid !== undefined ? !!it.valid : !!it.success;
+        const badgeCls = ok ? "badge-ok" : "badge-err";
+        const statusTxt = ok ? (it.san || it.move_uci || "OK") : (it.error_code || "ERRO");
         row.innerHTML = `
           <div>
             <strong>[${it.timestamp || "--:--"}] ${typeLabel}</strong>
@@ -732,12 +734,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         if (data.board && !selectedLogicalSquare) renderLogicalBoard(data.board);
         if (data.history) {
           const top = data.history[0];
-          const sig = top ? `${top.timestamp}|${top.type}|${top.move_uci}|${top.error_code}` : "empty";
+          const topKind = top ? (top.type || top.kind) : "";
+          const sig = top ? `${top.timestamp}|${topKind}|${top.move_uci}|${top.error_code}` : "empty";
           const changed = sig !== lastHistorySignature;
           lastHistorySignature = sig;
           renderHistory(data.history);
           if (isPoll && changed && top) {
-            const label = top.type === "manual_validate" ? "MAGNUS VALIDATE" : "Verificação Pós-Gantry";
+            const label = topKind === "manual_validate" ? "MAGNUS VALIDATE" : "Verificação Pós-Gantry";
             displayValidationCard(top, label);
           }
         }

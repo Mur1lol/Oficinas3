@@ -178,6 +178,7 @@ class PositionVerificationResult:
     def to_dict(self) -> dict:
         return {
             "kind": "post_gantry",
+            "valid": self.success,
             "success": self.success,
             "move_uci": self.move_uci,
             "origin_ok": self.origin_ok,
